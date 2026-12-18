@@ -44,4 +44,5 @@ Simply delete winmm.dll from the game folder.
 ### Credits & Open Source
 
 • Built with Microsoft mimalloc and TsudaKageyu's MinHook.
+
 • Source code (dllmain.cpp) is included for full transparency and security verification.
