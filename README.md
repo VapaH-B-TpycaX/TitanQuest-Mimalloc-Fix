@@ -4,7 +4,7 @@
 
 ### Overview
 
-A lightweight proxy DLL (winmm.dll) for Titan Quest Anniversary Edition (32-bit / x86) that replaces the legacy Visual C++ 2012 (MSVCR110.dll) memory management functions (malloc, calloc, realloc, free, operator new, operator delete) with Microsoft's modern, lock-free mimalloc allocator via MinHook.
+A lightweight winmm.dll proxy for the 32-bit x86 build of Titan Quest Anniversary Edition. Using MinHook, it redirects standard Windows UCRT memory routines (malloc, calloc, realloc, free, _msize, _expand, _recalloc) to Microsoft's lock-free mimalloc allocator at the executable entry point.
 
 ### Why is this needed?
 
@@ -12,11 +12,11 @@ The 2006 Iron Lore engine heavily relies on a single CPU thread and continuously
 
 ### Profiler Results (Very Sleepy, 32-bit)
 
-• Before (Stock MSVCR110.dll): operator new (33.77%) + free (26.75%) consumed 60.52% of the main thread's CPU time.
+• Stock Windows Heap: Allocation and deallocation routines took over 60% of the main thread's CPU budget during heavy combat
 <img width="998" height="491" alt="image (26)" src="https://github.com/user-attachments/assets/72adf4ed-a4e0-42c8-9726-152ae2a2aae0" />
 
 
-• After (with mimalloc hook): mi_malloc (~0.00%) + mi_free (0.045%) consume less than 0.05% of CPU time, leaving the main thread mostly idle on a 60 FPS cap and eliminating memory-induced stutters.
+• Patched Build: Memory calls drop below 0.05% CPU usage, smoothing out frame times and removing allocation stalls.
 <img width="1507" height="742" alt="image" src="https://github.com/user-attachments/assets/920fc541-b734-4430-92c2-eacd0cad52da" />
 
 
@@ -32,14 +32,15 @@ The 2006 Iron Lore engine heavily relies on a single CPU thread and continuously
 
 ### Installation
 
-1. Download the archive and extract winmm.dll into your game root folder (next to TQ.exe), e.g.:
-...\Steam\steamapps\common\Titan Quest Anniversary Edition\
+1. Place winmm.dll (and optionally tq_mimalloc.ini) into your game directory next to TQ.exe.
+
 2. (Optional) Add the game folder to your antivirus exclusions if it flags unsigned DLL hooks.
+
 3. Launch the game normally.
 
 ### Uninstallation
 
-Simply delete winmm.dll from the game folder.
+To uninstall, delete winmm.dll and tq_mimalloc.ini from the folder.
 
 ### Credits & Open Source
 
