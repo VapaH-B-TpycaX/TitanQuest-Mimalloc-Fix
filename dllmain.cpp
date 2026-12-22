@@ -1,7 +1,12 @@
 ﻿#include "pch.h"
+//#define TQ_ALLOC_STATS
 #include <windows.h>
+#include <string.h>
 #include "MinHook.h"
 #include "mimalloc.h"
+#pragma comment(lib, "user32.lib")
+
+
 #pragma comment(linker, "/export:CloseDriver=C:\\Windows\\SysWOW64\\winmm.CloseDriver,@2")
 #pragma comment(linker, "/export:DefDriverProc=C:\\Windows\\SysWOW64\\winmm.DefDriverProc,@3")
 #pragma comment(linker, "/export:DriverCallback=C:\\Windows\\SysWOW64\\winmm.DriverCallback,@4")
@@ -183,102 +188,349 @@
 #pragma comment(linker, "/export:waveOutUnprepareHeader=C:\\Windows\\SysWOW64\\winmm.waveOutUnprepareHeader,@180")
 #pragma comment(linker, "/export:waveOutWrite=C:\\Windows\\SysWOW64\\winmm.waveOutWrite,@181")
 
-
 typedef void* (__cdecl* pfn_malloc)(size_t);
 typedef void* (__cdecl* pfn_calloc)(size_t, size_t);
 typedef void* (__cdecl* pfn_realloc)(void*, size_t);
 typedef void(__cdecl* pfn_free)(void*);
-typedef int(__stdcall* pfn_WinMain)(HINSTANCE, HINSTANCE, LPSTR, int);
+typedef size_t(__cdecl* pfn_msize)(void*);
+typedef void* (__cdecl* pfn_expand)(void*, size_t);
+typedef void* (__cdecl* pfn_recalloc)(void*, size_t, size_t);
 
-static pfn_malloc orig_malloc = nullptr;
-static pfn_calloc orig_calloc = nullptr;
-static pfn_realloc orig_realloc = nullptr;
-static pfn_free orig_free = nullptr;
-static pfn_malloc orig_new = nullptr;
-static pfn_free orig_delete = nullptr;
+static pfn_malloc   orig_malloc = nullptr;
+static pfn_calloc   orig_calloc = nullptr;
+static pfn_realloc  orig_realloc = nullptr;
+static pfn_free     orig_free = nullptr;
+static pfn_msize    orig_msize = nullptr;
+static pfn_expand   orig_expand = nullptr;
+static pfn_recalloc orig_recalloc = nullptr;
+static pfn_malloc   orig_new = nullptr;
+static pfn_free     orig_delete = nullptr;
+static pfn_malloc   orig_new_arr = nullptr;
+static pfn_free     orig_delete_arr = nullptr;
+
+static LPVOID g_entryTarget = nullptr;
 static LPVOID orig_EntryPoint = nullptr;
 
+#ifdef TQ_ALLOC_STATS
+static volatile LONG g_statForeignFree = 0;
+static volatile LONG g_statForeignRealloc = 0;
+static volatile LONG g_statMiFree = 0;
+#define TQ_STAT(counter) InterlockedIncrement(&(counter))
+#else
+#define TQ_STAT(counter) ((void)0)
+#endif
+
+static __forceinline bool IsMiBlock(const void* p) {
+    return p != nullptr && mi_is_in_heap_region(p);
+}
+
+#define TQ_LOW_MEMORY 1
+
+static void LogAllocFail(size_t size) {
+    MEMORYSTATUSEX ms = { sizeof(ms) };
+    GlobalMemoryStatusEx(&ms);
+    char buf[160];
+    wsprintfA(buf, "[TQ-mimalloc] alloc failed: size=%lu KB, free address space=%lu MB\n",
+        (unsigned long)(size / 1024), (unsigned long)(ms.ullAvailVirtual / (1024 * 1024)));
+    OutputDebugStringA(buf);
+}
+
 void* __cdecl Hook_malloc(size_t size) {
-    return mi_malloc(size);
+    if (void* p = mi_malloc(size)) return p;
+    LogAllocFail(size);
+    return orig_malloc(size);
 }
 
 void* __cdecl Hook_calloc(size_t count, size_t size) {
-    return mi_calloc(count, size);
-}
-
-void* __cdecl Hook_realloc(void* ptr, size_t size) {
-    if (!ptr) return mi_malloc(size);
-    if (mi_is_in_heap_region(ptr)) {
-        return mi_realloc(ptr, size);
-    }
-    void* new_ptr = mi_malloc(size);
-    if (new_ptr && orig_free) {
-        size_t old_size = _msize(ptr);
-        memcpy(new_ptr, ptr, old_size < size ? old_size : size);
-        orig_free(ptr);
-    }
-    return new_ptr;
+    if (void* p = mi_calloc(count, size)) return p;
+    LogAllocFail(count * size);
+    return orig_calloc(count, size);
 }
 
 void __cdecl Hook_free(void* ptr) {
     if (!ptr) return;
-    if (mi_is_in_heap_region(ptr)) {
+    if (IsMiBlock(ptr)) {
+        TQ_STAT(g_statMiFree);
         mi_free(ptr);
     }
-    else if (orig_free) {
+    else {
+        TQ_STAT(g_statForeignFree);
         orig_free(ptr);
     }
 }
 
+void* __cdecl Hook_realloc(void* ptr, size_t size) {
+    if (!ptr) return Hook_malloc(size);
+
+    if (size == 0) {
+        Hook_free(ptr);
+        return nullptr;
+    }
+
+    if (IsMiBlock(ptr)) {
+        void* p = mi_realloc(ptr, size);
+        if (!p) LogAllocFail(size);
+        return p;
+    }
+
+    TQ_STAT(g_statForeignRealloc);
+    size_t old_size = orig_msize(ptr);
+    if (old_size == (size_t)-1)
+        return orig_realloc(ptr, size);
+
+    void* new_ptr = mi_malloc(size);
+    if (!new_ptr)
+        return orig_realloc(ptr, size);
+
+    memcpy(new_ptr, ptr, old_size < size ? old_size : size);
+    orig_free(ptr);
+    return new_ptr;
+}
+
+size_t __cdecl Hook_msize(void* ptr) {
+    return IsMiBlock(ptr) ? mi_usable_size(ptr) : orig_msize(ptr);
+}
+
+void* __cdecl Hook_expand(void* ptr, size_t size) {
+    if (IsMiBlock(ptr))
+        return mi_expand(ptr, size);
+    return orig_expand(ptr, size);
+}
+
+void* __cdecl Hook_recalloc(void* ptr, size_t count, size_t size) {
+    if (ptr && !IsMiBlock(ptr)) {
+        TQ_STAT(g_statForeignRealloc);
+        size_t old_size = orig_msize(ptr);
+        if (old_size == (size_t)-1)
+            return orig_recalloc(ptr, count, size);
+
+        if (size != 0 && count > ((size_t)-1) / size)
+            return orig_recalloc(ptr, count, size);
+
+        const size_t total = count * size;
+        void* new_ptr = mi_malloc(total);
+        if (!new_ptr)
+            return orig_recalloc(ptr, count, size);
+
+        const size_t copy_size = old_size < total ? old_size : total;
+        memcpy(new_ptr, ptr, copy_size);
+        if (total > copy_size)
+            memset((char*)new_ptr + copy_size, 0, total - copy_size);
+
+        orig_free(ptr);
+        return new_ptr;
+    }
+
+    if (!ptr) {
+        void* p = mi_calloc(count, size);
+        return p ? p : orig_recalloc(nullptr, count, size);
+    }
+
+    if (count == 0 || size == 0) {
+        Hook_free(ptr);
+        return nullptr;
+    }
+
+    if (size != 0 && count > ((size_t)-1) / size)
+        return nullptr;
+
+    const size_t total = count * size;
+    const size_t old_size = mi_usable_size(ptr);
+    void* p = mi_realloc(ptr, total);
+    if (p && total > old_size)
+        memset((char*)p + old_size, 0, total - old_size);
+    return p;
+}
+
 void* __cdecl Hook_new(size_t size) {
-    return mi_malloc(size);
+    if (void* p = mi_malloc(size)) return p;
+    LogAllocFail(size);
+    return orig_new(size);
 }
 
 void __cdecl Hook_delete(void* ptr) {
     if (!ptr) return;
-    if (mi_is_in_heap_region(ptr)) {
+    if (IsMiBlock(ptr)) {
+        TQ_STAT(g_statMiFree);
         mi_free(ptr);
     }
-    else if (orig_delete) {
+    else {
+        TQ_STAT(g_statForeignFree);
         orig_delete(ptr);
     }
 }
 
-// Эта функция сработает ровно в момент старта главного потока TQ.exe (до запуска других потоков)
-void __cdecl Hook_EntryPoint() {
-    // Снимаем хук с точки входа, он больше не нужен
-    MH_DisableHook(orig_EntryPoint);
+void* __cdecl Hook_new_arr(size_t size) {
+    if (void* p = mi_malloc(size)) return p;
+    LogAllocFail(size);
+    return orig_new_arr(size);
+}
 
-    // Ставим хуки на MSVCR110.dll — сейчас в игре работает только 1 главный поток, гонки нет
-    if (GetModuleHandleW(L"MSVCR110.dll")) {
-        MH_CreateHookApi(L"MSVCR110.dll", "malloc", &Hook_malloc, reinterpret_cast<LPVOID*>(&orig_malloc));
-        MH_CreateHookApi(L"MSVCR110.dll", "calloc", &Hook_calloc, reinterpret_cast<LPVOID*>(&orig_calloc));
-        MH_CreateHookApi(L"MSVCR110.dll", "realloc", &Hook_realloc, reinterpret_cast<LPVOID*>(&orig_realloc));
-        MH_CreateHookApi(L"MSVCR110.dll", "free", &Hook_free, reinterpret_cast<LPVOID*>(&orig_free));
-        MH_CreateHookApi(L"MSVCR110.dll", "??2@YAPAXI@Z", &Hook_new, reinterpret_cast<LPVOID*>(&orig_new));
-        MH_CreateHookApi(L"MSVCR110.dll", "??3@YAXPAX@Z", &Hook_delete, reinterpret_cast<LPVOID*>(&orig_delete));
-        MH_EnableHook(MH_ALL_HOOKS);
+void __cdecl Hook_delete_arr(void* ptr) {
+    if (!ptr) return;
+    if (IsMiBlock(ptr)) {
+        TQ_STAT(g_statMiFree);
+        mi_free(ptr);
+    }
+    else {
+        TQ_STAT(g_statForeignFree);
+        orig_delete_arr(ptr);
+    }
+}
+
+static bool SelfTestOwnership() {
+    static const size_t sizes[] = {
+        16, 1024, 64 * 1024, 1024 * 1024, 8 * 1024 * 1024, 32 * 1024 * 1024
+    };
+
+    for (size_t sz : sizes) {
+        void* p = mi_malloc(sz);
+        if (!p) return false;
+        const bool ok = mi_is_in_heap_region(p);
+        mi_free(p);
+        if (!ok) return false;
     }
 
-    // Передаём управление оригинальному запуску TQ.exe
+    HANDLE heap = GetProcessHeap();
+    void* foreign = HeapAlloc(heap, 0, 64);
+    if (!foreign) return false;
+    const bool foreign_ok = !mi_is_in_heap_region(foreign);
+    HeapFree(heap, 0, foreign);
+    return foreign_ok;
+}
+
+struct HookDesc {
+    LPCWSTR module;
+    LPCSTR  name;
+    LPVOID  detour;
+    LPVOID* original;
+    bool    required;
+    LPVOID  target;
+    bool    created;
+};
+
+static void RollbackHooks(HookDesc* hooks, size_t count) {
+    for (size_t i = 0; i < count; ++i)
+        if (hooks[i].created) {
+            MH_RemoveHook(hooks[i].target);
+            hooks[i].created = false;
+        }
+}
+
+static bool InstallAllocHooks() {
+    HookDesc hooks[] = {
+        { L"ucrtbase.dll",     "malloc",        (LPVOID)&Hook_malloc,     (LPVOID*)&orig_malloc,     true,  nullptr, false },
+        { L"ucrtbase.dll",     "calloc",        (LPVOID)&Hook_calloc,     (LPVOID*)&orig_calloc,     true,  nullptr, false },
+        { L"ucrtbase.dll",     "realloc",       (LPVOID)&Hook_realloc,    (LPVOID*)&orig_realloc,    true,  nullptr, false },
+        { L"ucrtbase.dll",     "free",          (LPVOID)&Hook_free,       (LPVOID*)&orig_free,       true,  nullptr, false },
+        { L"ucrtbase.dll",     "_msize",        (LPVOID)&Hook_msize,      (LPVOID*)&orig_msize,      true,  nullptr, false },
+        { L"ucrtbase.dll",     "_expand",       (LPVOID)&Hook_expand,     (LPVOID*)&orig_expand,     false, nullptr, false },
+        { L"ucrtbase.dll",     "_recalloc",     (LPVOID)&Hook_recalloc,   (LPVOID*)&orig_recalloc,   false, nullptr, false },
+        { L"vcruntime140.dll", "??2@YAPAXI@Z",  (LPVOID)&Hook_new,        (LPVOID*)&orig_new,        false, nullptr, false },
+        { L"vcruntime140.dll", "??3@YAXPAX@Z",  (LPVOID)&Hook_delete,     (LPVOID*)&orig_delete,     false, nullptr, false },
+        { L"vcruntime140.dll", "??_U@YAPAXI@Z", (LPVOID)&Hook_new_arr,    (LPVOID*)&orig_new_arr,    false, nullptr, false },
+        { L"vcruntime140.dll", "??_V@YAXPAX@Z", (LPVOID)&Hook_delete_arr, (LPVOID*)&orig_delete_arr, false, nullptr, false },
+    };
+    const size_t count = sizeof(hooks) / sizeof(hooks[0]);
+
+    for (size_t i = 0; i < count; ++i) {
+        HookDesc& h = hooks[i];
+        MH_STATUS st = MH_CreateHookApiEx(h.module, h.name, h.detour, h.original, &h.target);
+        if (st == MH_OK) {
+            h.created = true;
+        }
+        else if (!h.required) {
+            continue;
+        }
+        else {
+            RollbackHooks(hooks, count);
+            return false;
+        }
+    }
+
+    if (!SelfTestOwnership()) {
+        RollbackHooks(hooks, count);
+        return false;
+    }
+
+    for (size_t i = 0; i < count; ++i)
+        if (hooks[i].created)
+            MH_QueueEnableHook(hooks[i].target);
+
+    if (MH_ApplyQueued() != MH_OK) {
+        RollbackHooks(hooks, count);
+        return false;
+    }
+    return true;
+}
+
+static void ConfigureMimalloc() {
+    MEMORYSTATUSEX ms = { sizeof(ms) };
+    GlobalMemoryStatusEx(&ms);
+
+    // Если у процесса больше 2.5 ГБ виртуальной памяти (включен LAA 4 ГБ) — берём 64 МБ, иначе 32 МБ
+    const bool has4GbLAA = (ms.ullTotalVirtual > (2560ULL * 1024ULL * 1024ULL));
+    UINT defaultArenaKB = has4GbLAA ? (64 * 1024) : (32 * 1024);
+    UINT defaultPurgeMs = has4GbLAA ? 10 : 0;
+
+    // Читаем опциональный конфиг рядом с TQ.exe (если файла нет — используются значения по умолчанию)
+    UINT arenaKB = GetPrivateProfileIntA("Settings", "ArenaReserveKB", defaultArenaKB, ".\\tq_mimalloc.ini");
+    UINT purgeMs = GetPrivateProfileIntA("Settings", "PurgeDelayMs", defaultPurgeMs, ".\\tq_mimalloc.ini");
+
+    // Защита от слишком больших значений, которые могут уронить 32-битный процесс
+    if (arenaKB < 16 * 1024) arenaKB = 16 * 1024;
+    if (arenaKB > 256 * 1024) arenaKB = 256 * 1024;
+
+    mi_option_set(mi_option_arena_reserve, (long)arenaKB);
+    mi_option_set(mi_option_purge_delay, (long)purgeMs);
+}
+
+static void __cdecl Hook_EntryPoint() {
+    MH_DisableHook(g_entryTarget);
+
+    if (GetModuleHandleW(L"ucrtbase.dll") && GetModuleHandleW(L"vcruntime140.dll")) {
+        ConfigureMimalloc();
+        OutputDebugStringA(InstallAllocHooks()
+            ? "[TQ-mimalloc] hooks enabled\n"
+            : "[TQ-mimalloc] hooks NOT enabled\n");
+    }
+
     ((void(__cdecl*)())orig_EntryPoint)();
 }
+
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpReserved) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
 
-        if (MH_Initialize() == MH_OK) {
-            // Находим точку входа (EntryPoint) главного модуля TQ.exe
-            HMODULE hExe = GetModuleHandleW(nullptr);
-            PIMAGE_DOS_HEADER dosHeader = (PIMAGE_DOS_HEADER)hExe;
-            PIMAGE_NT_HEADERS ntHeaders = (PIMAGE_NT_HEADERS)((BYTE*)hExe + dosHeader->e_lfanew);
-            LPVOID entryPoint = (LPVOID)((BYTE*)hExe + ntHeaders->OptionalHeader.AddressOfEntryPoint);
+        if (MH_Initialize() != MH_OK)
+            return TRUE;
 
-            if (MH_CreateHook(entryPoint, &Hook_EntryPoint, &orig_EntryPoint) == MH_OK) {
-                MH_EnableHook(entryPoint);
-            }
+        HMODULE hExe = GetModuleHandleW(nullptr);
+        PIMAGE_DOS_HEADER dosHeader = (PIMAGE_DOS_HEADER)hExe;
+        if (!hExe || dosHeader->e_magic != IMAGE_DOS_SIGNATURE) {
+            MH_Uninitialize();
+            return TRUE;
+        }
+        PIMAGE_NT_HEADERS ntHeaders = (PIMAGE_NT_HEADERS)((BYTE*)hExe + dosHeader->e_lfanew);
+        if (ntHeaders->Signature != IMAGE_NT_SIGNATURE || ntHeaders->OptionalHeader.AddressOfEntryPoint == 0) {
+            MH_Uninitialize();
+            return TRUE;
+        }
+        g_entryTarget = (LPVOID)((BYTE*)hExe + ntHeaders->OptionalHeader.AddressOfEntryPoint);
+
+        if (MH_CreateHook(g_entryTarget, (LPVOID)&Hook_EntryPoint, &orig_EntryPoint) != MH_OK ||
+            MH_EnableHook(g_entryTarget) != MH_OK) {
+            MH_Uninitialize();
         }
     }
+#ifdef TQ_ALLOC_STATS
+    else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
+        char buf[160];
+        wsprintfA(buf, "[TQ-mimalloc] mi_free=%ld foreign_free=%ld foreign_realloc=%ld\n",
+            (long)g_statMiFree, (long)g_statForeignFree, (long)g_statForeignRealloc);
+        OutputDebugStringA(buf);
+    }
+#endif
     return TRUE;
 }
